@@ -1738,7 +1738,9 @@ async function decodeCommandArray(commands, inputs, registry, chainId = 1) {
     }
   };
 
-  const parseV3Path = (pathHex) => {
+  const parseMetadataDeclaredPackedPath = (pathHex, paramDef) => {
+    const declaredFormat = paramDef?.format || paramDef?.pathFormat || paramDef?.encoding;
+    if (!['packedPath', 'packedTokenPath', 'uniswapV3Path', 'v3Path'].includes(declaredFormat)) return null;
     if (!pathHex) return null;
     const hex = pathHex.startsWith('0x') ? pathHex.slice(2) : pathHex;
     if (hex.length < 40) return null;
@@ -1761,6 +1763,7 @@ async function decodeCommandArray(commands, inputs, registry, chainId = 1) {
 
     if (cmdDef) {
       let decodedParams = {};
+      const decodedParamDefs = {};
       let intent = cmdDef.intent || cmdDef.name;
 
       // Try to decode input data if available and command has input definitions
@@ -1797,6 +1800,7 @@ async function decodeCommandArray(commands, inputs, registry, chainId = 1) {
             }
 
             decodedParams[paramDef.name] = value;
+            decodedParamDefs[paramDef.name] = paramDef;
           }
 
           // Debug: Log decoded parameters
@@ -1824,7 +1828,7 @@ async function decodeCommandArray(commands, inputs, registry, chainId = 1) {
 
             // V3/V2 path support
             if (decodedParams.path && typeof decodedParams.path === 'string') {
-              const parsed = parseV3Path(decodedParams.path);
+              const parsed = parseMetadataDeclaredPackedPath(decodedParams.path, decodedParamDefs.path);
               if (parsed) {
                 tokenInAddr = parsed.tokenIn;
                 tokenOutAddr = parsed.tokenOut;

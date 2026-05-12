@@ -421,8 +421,8 @@ class RecursiveCalldataDecoder {
     // Structure comes from metadata's parsing.multicallStructure
     const fieldsToCheck = format?.fields || [];
     for (const field of fieldsToCheck) {
-      // Look for multicallBatch format or transactions field
-      if (field.format === 'multicallBatch' || field.path === 'transactions') {
+      // Only metadata-declared multicall batch fields are parsed.
+      if (field.format === 'multicallBatch') {
         const paramName = field.path;
 
         // Skip if already processed
@@ -579,7 +579,7 @@ class RecursiveCalldataDecoder {
       let decodedOp = {
         index: i,
         operation: op.operation,
-        operationType: this.getOperationType(op.operation),
+        operationType: this.getOperationType(op.operation, structure),
         to: op.to,
         value: op.value,
         data: op.data,
@@ -871,11 +871,15 @@ class RecursiveCalldataDecoder {
    * @param {number} opCode - Operation code
    * @returns {object}
    */
-  getOperationType(opCode) {
-    // Operation types - common multicall convention
-    // 0 = Call, 1 = DelegateCall (used by Safe, and others)
-    if (opCode === 0) return { name: 'Call', color: '#48bb78' };
-    if (opCode === 1) return { name: 'DelegateCall', color: '#ed8936' };
+  getOperationType(opCode, structure = null) {
+    const labels = structure?.operationLabels || structure?.operations || {};
+    const key = String(opCode);
+    const hexKey = typeof opCode === 'number' ? `0x${opCode.toString(16)}` : key;
+    const label = labels[key] || labels[hexKey];
+    if (typeof label === 'string') return { name: label, color: '#a0aec0' };
+    if (label && typeof label === 'object') {
+      return { name: label.name || `Operation ${opCode}`, color: label.color || '#a0aec0' };
+    }
     return { name: `Operation ${opCode}`, color: '#a0aec0' };
   }
 

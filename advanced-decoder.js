@@ -287,246 +287,87 @@ class AdvancedTransactionDecoder {
   }
 
   /**
-   * Enhanced nested call analysis with true bytecode separation
+   * Metadata-only nested call analysis.
+   *
+   * This legacy advanced decoder must not infer wrappers, routers, targets,
+   * tuple semantics, or selectors from ABI shape/raw bytes. Recursive decode
+   * authority lives in recursive-decoder.js and is driven only by verified
+   * ERC-7730 metadata fields such as calldata/target/value paths.
    */
   async analyzeNestedCalls(calldata, contractAddress, chainId, depth = 0) {
     if (depth >= this.maxDepth) {
       KAISIGN_DEBUG && console.log(`[AdvDecoder] Max nesting depth reached: ${depth}`);
+      return { calls: [], intents: [], bytecodes: [], truncated: true };
+    }
+
+    const recursiveDecoder = window.recursiveCalldataDecoder;
+    if (!recursiveDecoder || typeof recursiveDecoder.decode !== 'function') {
+      KAISIGN_DEBUG && console.log('[AdvDecoder] Recursive metadata decoder unavailable; no nested calls inferred');
       return { calls: [], intents: [], bytecodes: [] };
     }
 
-    const selector = this.extractFunctionSelector(calldata);
+    try {
+      const result = await recursiveDecoder.decode(calldata, contractAddress, chainId, null, depth);
+      return this.flattenMetadataNestedResult(result);
+    } catch (error) {
+      KAISIGN_DEBUG && console.log('[AdvDecoder] Metadata nested analysis failed:', error.message);
+      return {
+        calls: [],
+        intents: [],
+        bytecodes: [],
+        errors: [{ message: error.message }]
+      };
+    }
+  }
+
+  flattenMetadataNestedResult(result) {
     const calls = [];
     const intents = [];
     const bytecodes = [];
 
-    // Check if this looks like a multicall based on data structure
-    // Multicall detection now based on metadata from subgraph
-    const isMulticall = this.looksLikeMulticall(calldata);
+    const visit = (node, parentPath = '') => {
+      const nested = node?.nestedDecodes || [];
+      for (let i = 0; i < nested.length; i++) {
+        const item = nested[i];
+        const nestedResult = item.result || item.decoded || item;
+        const fieldPath = item.fieldPath || `${parentPath}[${i}]`;
+        const target = item.targetAddress || nestedResult?.targetAddress || nestedResult?.to;
+        const bytecode = nestedResult?.rawData || nestedResult?.calldata || nestedResult?.data;
+        const selector = bytecode && bytecode.length >= 10 ? bytecode.slice(0, 10) : nestedResult?.selector;
 
-    if (isMulticall) {
-      KAISIGN_DEBUG && console.log(`[AdvDecoder] Found potential multicall pattern at depth ${depth}`);
-
-      try {
-        const extractedBytecodes = await this.decodeMulticall(calldata, contractAddress, chainId);
-        
-        // Process each extracted bytecode
-        for (const extracted of extractedBytecodes) {
-          bytecodes.push(extracted);
-
-          // Decode the individual bytecode
-          const nestedResult = await this.decodeCalldata(extracted.bytecode, extracted.target, chainId);
-          
-          const callInfo = {
-            ...extracted,
-            decoded: nestedResult,
-            intent: nestedResult.success ? nestedResult.intent : 'Unknown function',
-            depth: depth + 1
-          };
-          
-          calls.push(callInfo);
-          if (nestedResult.success) {
-            intents.push(nestedResult.intent);
-          }
-          
-          // Recursively check for deeper nesting
-          if (this.looksLikeCalldata(extracted.bytecode)) {
-            if (this.looksLikeMulticall(extracted.bytecode)) {
-              // Multicall pattern - use full recursive analysis
-              const deeperNesting = await this.analyzeNestedCalls(
-                extracted.bytecode, extracted.target, chainId, depth + 1
-              );
-
-              calls.push(...deeperNesting.calls);
-              intents.push(...deeperNesting.intents);
-              bytecodes.push(...deeperNesting.bytecodes);
-            } else {
-              // Not a multicall, but may have embedded bytecodes (like execute's func param)
-              const embeddedBytecodes = await this.extractEmbeddedBytecodes(extracted.bytecode, extracted.target, chainId);
-
-              for (const embedded of embeddedBytecodes) {
-                bytecodes.push(embedded);
-
-                const embeddedResult = await this.decodeCalldata(embedded.bytecode, embedded.target, chainId);
-
-                calls.push({
-                  ...embedded,
-                  decoded: embeddedResult,
-                  intent: embeddedResult.success ? embeddedResult.intent : 'Unknown function',
-                  depth: depth + 2
-                });
-
-                if (embeddedResult.success) {
-                  intents.push(embeddedResult.intent);
-                }
-              }
-            }
-          }
-        }
-      } catch (error) {
-        KAISIGN_DEBUG && console.log(`[AdvDecoder] Failed to analyze nested calls:`, error.message);
-      }
-    } else {
-      // Not a multicall, but might contain embedded calldata
-      const embeddedBytecodes = await this.extractEmbeddedBytecodes(calldata, contractAddress, chainId);
-      
-      for (const embedded of embeddedBytecodes) {
-        bytecodes.push(embedded);
-        
-        const nestedResult = await this.decodeCalldata(embedded.bytecode, embedded.target, chainId);
-        
         calls.push({
-          ...embedded,
+          index: calls.length,
+          target,
+          bytecode,
+          selector,
           decoded: nestedResult,
-          intent: nestedResult.success ? nestedResult.intent : 'Unknown function',
-          depth: depth + 1
+          intent: nestedResult?.aggregatedIntent || nestedResult?.intent || 'Unknown function',
+          depth: nestedResult?.depth,
+          fieldPath
         });
-        
-        if (nestedResult.success) {
-          intents.push(nestedResult.intent);
-        }
-      }
-    }
 
-    return { calls, intents, bytecodes };
-  }
-
-  /**
-   * Extract embedded bytecodes from non-multicall functions
-   */
-  async extractEmbeddedBytecodes(calldata, contractAddress, chainId) {
-    const embeddedBytecodes = [];
-    
-    try {
-      // Get function metadata to understand parameters
-      const metadata = await this.getContractMetadata(contractAddress, chainId);
-      const selector = this.extractFunctionSelector(calldata);
-      
-      if (metadata?.context?.contract?.abi) {
-        const abiFunction = metadata.context.contract.abi.find(
-          item => item.type === 'function' && item.selector === selector
-        );
-        
-        if (abiFunction?.inputs) {
-          const paramData = calldata.slice(10);
-          const decodedParams = this.decodeABIParameters(abiFunction.inputs, paramData);
-          
-          let embeddedIndex = 0;
-          for (const [paramName, paramValue] of Object.entries(decodedParams)) {
-            if (this.looksLikeCalldata(paramValue)) {
-              embeddedBytecodes.push({
-                index: embeddedIndex++,
-                target: this.extractTargetFromEmbedded(paramValue, decodedParams) || contractAddress,
-                bytecode: paramValue,
-                selector: this.extractFunctionSelector(paramValue),
-                value: '0x0',
-                callType: 'EMBEDDED',
-                parentCall: abiFunction.name,
-                parameterName: paramName
-              });
-            }
-          }
-        }
-      }
-      
-      // DISABLED: scanForCalldataPatterns was creating garbage by sliding window over all bytes
-      // The recursive decoder already handles nested calldata properly via metadata
-      // const additionalBytecodes = this.scanForCalldataPatterns(calldata, contractAddress);
-      // embeddedBytecodes.push(...additionalBytecodes);
-
-    } catch (error) {
-      KAISIGN_DEBUG && console.log(`[AdvDecoder] Embedded bytecode extraction error:`, error.message);
-    }
-    
-    return embeddedBytecodes;
-  }
-
-  /**
-   * Scan raw calldata for patterns that look like embedded function calls
-   */
-  scanForCalldataPatterns(calldata, contractAddress) {
-    const patterns = [];
-    const data = calldata.slice(2); // Remove 0x prefix
-    
-    // Look for potential function selectors (4 bytes at 32-byte boundaries)
-    for (let i = 8; i < data.length - 8; i += 2) {
-      const potentialSelector = '0x' + data.slice(i, i + 8);
-      
-      // Check if this looks like a function selector
-      if (this.couldBeFunctionSelector(potentialSelector)) {
-        // Check if there's enough data after the selector
-        const remainingData = data.slice(i + 8);
-        if (remainingData.length >= 64) { // At least one parameter
-          const embeddedBytecode = '0x' + data.slice(i);
-          
-          patterns.push({
-            index: patterns.length,
-            target: contractAddress,
-            bytecode: embeddedBytecode,
-            selector: potentialSelector,
-            value: '0x0',
-            callType: 'PATTERN_DETECTED',
-            parentCall: 'unknown',
-            note: `Found at offset ${i / 2}`
+        if (bytecode) {
+          bytecodes.push({
+            index: bytecodes.length,
+            target,
+            bytecode,
+            selector,
+            fieldPath
           });
         }
-      }
-    }
-    
-    return patterns;
-  }
 
-  /**
-   * Check if a value could be a function selector
-   */
-  couldBeFunctionSelector(value) {
-    if (!value || typeof value !== 'string' || value.length !== 10) return false;
-    if (!value.startsWith('0x')) return false;
-    
-    // Simple heuristic: most function selectors have some pattern
-    const hex = value.slice(2);
-    if (hex === '00000000' || hex === 'ffffffff') return false; // Too simple
-    
-    // Check if hex is valid
-    return /^[a-fA-F0-9]{8}$/.test(hex);
-  }
+        if (nestedResult?.nestedIntents?.length) {
+          intents.push(...nestedResult.nestedIntents);
+        } else if (nestedResult?.aggregatedIntent || nestedResult?.intent) {
+          intents.push(nestedResult.aggregatedIntent || nestedResult.intent);
+        }
 
-  /**
-   * Try to extract target address from embedded calldata context
-   */
-  extractTargetFromEmbedded(bytecode, allParams) {
-    // Look for address parameters in the same function call
-    for (const [paramName, paramValue] of Object.entries(allParams)) {
-      if (typeof paramValue === 'string' && this.isValidAddress(paramValue)) {
-        // If parameter name suggests it's a target (to, target, contract, dest, etc.)
-        const lowerParamName = paramName.toLowerCase();
-        if (lowerParamName.includes('to') ||
-            lowerParamName.includes('target') ||
-            lowerParamName.includes('contract') ||
-            lowerParamName.includes('recipient') ||
-            lowerParamName.includes('dest')) {
-          return paramValue;
-        }
+        visit(nestedResult, fieldPath);
       }
-    }
-    
-    // Try to extract from the bytecode itself (first address-like parameter)
-    try {
-      const paramData = bytecode.slice(10); // Remove selector
-      for (let i = 0; i < Math.min(3, paramData.length / 64); i++) {
-        const param = paramData.slice(i * 64, (i + 1) * 64);
-        if (param.startsWith('000000000000000000000000')) {
-          const address = '0x' + param.slice(24);
-          if (this.isValidAddress(address)) {
-            return address;
-          }
-        }
-      }
-    } catch (error) {
-      // Ignore extraction errors
-    }
-    
-    return null;
+    };
+
+    visit(result);
+    return { calls, intents, bytecodes };
   }
 
   /**
@@ -552,343 +393,12 @@ class AdvancedTransactionDecoder {
   }
 
   /**
-   * Enhanced multicall decoder - GENERIC, metadata-driven
-   * No hardcoded selector routing - uses generic ABI-based extraction
+   * Legacy nested extraction entry point kept for compatibility.
+   * No ABI-shape or protocol-specific extraction is performed here.
    */
-  async decodeMulticall(calldata, contractAddress, chainId) {
-    try {
-      // No hardcoded selector routing - always use generic ABI-based extraction
-      // Metadata provides the ABI structure for proper decoding
-      const extractedCalls = await this.extractGenericMulticallBytecodes(calldata, contractAddress, chainId);
-      return extractedCalls;
-    } catch (error) {
-      KAISIGN_DEBUG && console.log(`[AdvDecoder] Multicall decode error:`, error.message);
-      return [];
-    }
-  }
-
-  /**
-   * Extract bytecodes from standard multicall format
-   */
-  extractStandardMulticallBytecodes(paramData, contractAddress) {
-    const extractedCalls = [];
-    
-    try {
-      // Decode bytes[] array with proper ABI parsing
-      const arrayOffset = parseInt(paramData.slice(0, 64), 16) * 2;
-      const arrayLength = parseInt(paramData.slice(arrayOffset, arrayOffset + 64), 16);
-      
-      let currentOffset = arrayOffset + 64;
-      
-      for (let i = 0; i < arrayLength; i++) {
-        const callDataOffsetHex = paramData.slice(currentOffset, currentOffset + 64);
-        const callDataOffset = parseInt(callDataOffsetHex, 16) * 2 + arrayOffset;
-        
-        const callDataLengthHex = paramData.slice(callDataOffset, callDataOffset + 64);
-        const callDataLength = parseInt(callDataLengthHex, 16) * 2;
-        
-        const callDataHex = paramData.slice(callDataOffset + 64, callDataOffset + 64 + callDataLength);
-        const bytecode = '0x' + callDataHex;
-        
-        // Extract actual function selector and validate
-        const nestedSelector = this.extractFunctionSelector(bytecode);
-        
-        extractedCalls.push({
-          index: i,
-          target: contractAddress,
-          bytecode: bytecode,
-          selector: nestedSelector,
-          value: '0x0',
-          callType: 'CALL',
-          parentCall: 'multicall'
-        });
-        
-        currentOffset += 64;
-      }
-
-      KAISIGN_DEBUG && console.log(`[AdvDecoder] Extracted ${extractedCalls.length} bytecodes from standard multicall`);
-    } catch (error) {
-      KAISIGN_DEBUG && console.log(`[AdvDecoder] Standard multicall bytecode extraction error:`, error.message);
-    }
-    
-    return extractedCalls;
-  }
-
-  /**
-   * Extract bytecodes from multicall with deadline
-   */
-  extractMulticallWithDeadlineBytecodes(paramData, contractAddress) {
-    try {
-      // Skip deadline (first 32 bytes = 64 hex chars)
-      const deadlineHex = paramData.slice(0, 64);
-      const deadline = parseInt(deadlineHex, 16);
-      
-      // Extract calls array starting after deadline parameter
-      const callsArrayOffset = parseInt(paramData.slice(64, 128), 16) * 2;
-      const callsData = paramData.slice(callsArrayOffset - 64); // Adjust for offset calculation
-      
-      const extractedCalls = this.extractStandardMulticallBytecodes(callsData, contractAddress);
-      
-      // Add deadline context to each call
-      extractedCalls.forEach(call => {
-        call.deadline = deadline;
-        call.parentCall = 'multicallWithDeadline';
-      });
-
-      KAISIGN_DEBUG && console.log(`[AdvDecoder] Extracted ${extractedCalls.length} bytecodes from deadline multicall (deadline: ${deadline})`);
-      return extractedCalls;
-    } catch (error) {
-      KAISIGN_DEBUG && console.log(`[AdvDecoder] Deadline multicall bytecode extraction error:`, error.message);
-      return [];
-    }
-  }
-
-  /**
-   * Extract bytecodes from multicall with value
-   */
-  extractMulticallValueBytecodes(paramData, contractAddress) {
-    try {
-      // multicall with value typically has signature: multicall(uint256 value, bytes[] data)
-      const valueHex = paramData.slice(0, 64);
-      const value = '0x' + parseInt(valueHex, 16).toString(16);
-      
-      const callsArrayOffset = parseInt(paramData.slice(64, 128), 16) * 2;
-      const callsData = paramData.slice(callsArrayOffset - 64);
-      
-      const extractedCalls = this.extractStandardMulticallBytecodes(callsData, contractAddress);
-      
-      // Add value context to each call
-      extractedCalls.forEach(call => {
-        call.value = value;
-        call.parentCall = 'multicallValue';
-      });
-
-      KAISIGN_DEBUG && console.log(`[AdvDecoder] Extracted ${extractedCalls.length} bytecodes from value multicall (value: ${value})`);
-      return extractedCalls;
-    } catch (error) {
-      KAISIGN_DEBUG && console.log(`[AdvDecoder] Value multicall bytecode extraction error:`, error.message);
-      return [];
-    }
-  }
-
-  /**
-   * Extract bytecodes from Universal Router execute function
-   */
-  extractUniversalRouterBytecodes(paramData, contractAddress) {
-    const extractedCalls = [];
-    
-    try {
-      // Universal Router execute(bytes commands, bytes[] inputs, uint256 deadline)
-      const commandsOffset = parseInt(paramData.slice(0, 64), 16) * 2;
-      const inputsOffset = parseInt(paramData.slice(64, 128), 16) * 2;
-      const deadline = parseInt(paramData.slice(128, 192), 16);
-      
-      // Extract commands bytes
-      const commandsLengthHex = paramData.slice(commandsOffset, commandsOffset + 64);
-      const commandsLength = parseInt(commandsLengthHex, 16) * 2;
-      const commandsHex = paramData.slice(commandsOffset + 64, commandsOffset + 64 + commandsLength);
-      
-      // Extract inputs array
-      const inputsArrayLengthHex = paramData.slice(inputsOffset, inputsOffset + 64);
-      const inputsArrayLength = parseInt(inputsArrayLengthHex, 16);
-      
-      let currentInputOffset = inputsOffset + 64;
-      
-      // Parse each command and corresponding input
-      for (let i = 0; i < Math.min(commandsHex.length / 2, inputsArrayLength); i++) {
-        const commandByte = commandsHex.slice(i * 2, (i + 1) * 2);
-        const command = parseInt(commandByte, 16);
-        
-        // Get input data for this command
-        if (i < inputsArrayLength) {
-          const inputOffsetHex = paramData.slice(currentInputOffset, currentInputOffset + 64);
-          const inputDataOffset = parseInt(inputOffsetHex, 16) * 2 + inputsOffset;
-          
-          const inputLengthHex = paramData.slice(inputDataOffset, inputDataOffset + 64);
-          const inputLength = parseInt(inputLengthHex, 16) * 2;
-          
-          const inputDataHex = paramData.slice(inputDataOffset + 64, inputDataOffset + 64 + inputLength);
-          const inputBytecode = '0x' + inputDataHex;
-          
-          // Try to extract target from input data (depends on command type)
-          const target = this.extractTargetFromUniversalRouterInput(command, inputBytecode) || contractAddress;
-          
-          extractedCalls.push({
-            index: i,
-            target: target,
-            bytecode: inputBytecode,
-            selector: this.extractFunctionSelector(inputBytecode),
-            value: '0x0',
-            callType: 'DELEGATECALL',
-            parentCall: 'universalRouter',
-            command: command,
-            deadline: deadline
-          });
-          
-          currentInputOffset += 64;
-        }
-      }
-
-      KAISIGN_DEBUG && console.log(`[AdvDecoder] Extracted ${extractedCalls.length} bytecodes from Universal Router execute`);
-    } catch (error) {
-      KAISIGN_DEBUG && console.log(`[AdvDecoder] Universal Router bytecode extraction error:`, error.message);
-      
-      // Fallback: treat entire paramData as single complex call
-      extractedCalls.push({
-        index: 0,
-        target: contractAddress,
-        bytecode: '0x3593564c' + paramData,
-        selector: '0x3593564c',
-        value: '0x0',
-        callType: 'CALL',
-        parentCall: 'universalRouter',
-        note: 'Complex Universal Router execution - partial decode'
-      });
-    }
-    
-    return extractedCalls;
-  }
-
-  /**
-   * Extract target address from Universal Router input based on command
-   */
-  extractTargetFromUniversalRouterInput(command, inputBytecode) {
-    try {
-      // Universal Router command types (simplified)
-      // 0x00: V3_SWAP_EXACT_IN, 0x01: V3_SWAP_EXACT_OUT, etc.
-      // Most commands have target as first parameter or embedded in data
-      
-      if (inputBytecode.length >= 42) { // At least an address
-        // Try to find address pattern in first few parameters
-        for (let i = 0; i < Math.min(3, (inputBytecode.length - 2) / 64); i++) {
-          const paramStart = 2 + (i * 64);
-          const param = inputBytecode.slice(paramStart, paramStart + 64);
-          
-          // Check if parameter looks like an address (last 40 chars as hex)
-          if (param.length === 64 && param.startsWith('000000000000000000000000')) {
-            const potentialAddress = '0x' + param.slice(24);
-            if (this.isValidAddress(potentialAddress)) {
-              return potentialAddress;
-            }
-          }
-        }
-      }
-      
-      return null;
-    } catch (error) {
-      return null;
-    }
-  }
-
-  /**
-   * Validate if string is a valid Ethereum address
-   */
-  isValidAddress(address) {
-    return /^0x[a-fA-F0-9]{40}$/.test(address) && address !== '0x0000000000000000000000000000000000000000';
-  }
-
-  /**
-   * Generic multicall bytecode extraction using ABI
-   */
-  async extractGenericMulticallBytecodes(calldata, contractAddress, chainId) {
-    const extractedCalls = [];
-    
-    try {
-      const metadata = await this.getContractMetadata(contractAddress, chainId);
-      if (!metadata?.context?.contract?.abi) {
-        return [];
-      }
-      
-      const selector = this.extractFunctionSelector(calldata);
-      const abiFunction = metadata.context.contract.abi.find(
-        item => item.type === 'function' && item.selector === selector
-      );
-      
-      if (!abiFunction || !abiFunction.inputs) {
-        return [];
-      }
-      
-      // Look for parameters that might contain call data
-      const paramData = calldata.slice(10);
-      const decodedParams = this.decodeABIParameters(abiFunction.inputs, paramData);
-      
-      let callIndex = 0;
-      for (const [paramName, paramValue] of Object.entries(decodedParams)) {
-        if (this.looksLikeCalldata(paramValue)) {
-          extractedCalls.push({
-            index: callIndex++,
-            target: contractAddress,
-            bytecode: paramValue,
-            selector: this.extractFunctionSelector(paramValue),
-            value: '0x0',
-            callType: 'CALL',
-            parentCall: abiFunction.name,
-            parameterName: paramName
-          });
-        } else if (Array.isArray(paramValue)) {
-          // Handle arrays of call data or tuple arrays like (address,uint256,bytes)[]
-          for (let i = 0; i < paramValue.length; i++) {
-            const item = paramValue[i];
-
-            // Check if array element is direct calldata
-            if (this.looksLikeCalldata(item)) {
-              extractedCalls.push({
-                index: callIndex++,
-                target: contractAddress,
-                bytecode: item,
-                selector: this.extractFunctionSelector(item),
-                value: '0x0',
-                callType: 'CALL',
-                parentCall: abiFunction.name,
-                parameterName: `${paramName}[${i}]`
-              });
-            }
-            // Check if array element is a tuple with (to, value, data) structure
-            else if (typeof item === 'object' && item !== null) {
-              // Handle tuple arrays like (address,uint256,bytes)[] for executeMultiple/executeBatch
-              const to = item.to || item[0];
-              const value = item.value || item[1] || '0x0';
-              const data = item.data || item[2];
-
-              if (to && data && this.looksLikeCalldata(data)) {
-                extractedCalls.push({
-                  index: callIndex++,
-                  target: to.toLowerCase ? to.toLowerCase() : to,
-                  bytecode: data,
-                  selector: this.extractFunctionSelector(data),
-                  value: value?.toString?.() || '0x0',
-                  callType: 'CALL',
-                  parentCall: abiFunction.name,
-                  parameterName: `${paramName}[${i}]`,
-                  tupleFields: { to, value, data }
-                });
-              }
-              // Handle ERC-4337 UserOperation style tuples: (sender, nonce, initCode, callData, ...)
-              // sender = target address, callData = nested calldata
-              else if (item.sender && item.callData && this.looksLikeCalldata(item.callData)) {
-                extractedCalls.push({
-                  index: callIndex++,
-                  target: item.sender.toLowerCase ? item.sender.toLowerCase() : item.sender,
-                  bytecode: item.callData,
-                  selector: this.extractFunctionSelector(item.callData),
-                  value: '0x0',
-                  callType: 'USEROP',
-                  parentCall: abiFunction.name,
-                  parameterName: `${paramName}[${i}].callData`,
-                  tupleFields: { sender: item.sender, callData: item.callData }
-                });
-              }
-            }
-          }
-        }
-      }
-
-      KAISIGN_DEBUG && console.log(`[AdvDecoder] Extracted ${extractedCalls.length} bytecodes from generic multicall function`);
-    } catch (error) {
-      KAISIGN_DEBUG && console.log(`[AdvDecoder] Generic multicall extraction error:`, error.message);
-    }
-    
-    return extractedCalls;
+  async decodeMetadataDefinedNestedCalls(calldata, contractAddress, chainId) {
+    const analysis = await this.analyzeNestedCalls(calldata, contractAddress, chainId, 0);
+    return analysis.bytecodes || [];
   }
 
   /**
@@ -902,29 +412,6 @@ class AdvancedTransactionDecoder {
     // Check if first 4 bytes could be a function selector
     const selector = value.slice(0, 10);
     return /^0x[a-fA-F0-9]{8}$/.test(selector);
-  }
-
-  /**
-   * Check if calldata looks like a multicall based on data structure
-   * This is a heuristic - actual detection comes from metadata
-   */
-  looksLikeMulticall(calldata) {
-    if (!this.looksLikeCalldata(calldata)) return false;
-
-    // Check if data is long enough to contain multiple calls
-    // Minimum: selector (10) + offset (64) + length (64) + some data
-    if (calldata.length < 200) return false;
-
-    // Check for common multicall patterns in the data
-    // This is a heuristic - the real detection happens via metadata
-    const paramData = calldata.slice(10);
-
-    // Check if first word points to a reasonable offset (usually 0x20 = 32 for single bytes param)
-    const firstWord = paramData.slice(0, 64);
-    const offset = parseInt(firstWord, 16);
-
-    // Offset should be 32 (0x20) for standard bytes parameter encoding
-    return offset === 32 || offset === 64 || offset === 96;
   }
 
   /**
